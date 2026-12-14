@@ -13,6 +13,7 @@ API = "https://www.googleapis.com/youtube/v3"
 KST = timezone(timedelta(hours=9))
 SHORTS_MAX_SEC = 180  # 숏폼 기준: 3분 이하
 CHANNEL_FILE = Path(__file__).with_name("channels.json")
+FAILED_FILE = Path(__file__).with_name("failed_channels.txt")
 
 PERIODS = {"1일": 1, "3일": 3, "1주일": 7, "1개월": 30, "3개월": 90, "6개월": 180, "1년": 365}
 
@@ -42,6 +43,20 @@ def save_channels(channels):
         CHANNEL_FILE.write_text(json.dumps(channels, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         st.warning("채널 목록을 파일에 저장하지 못했습니다. 이번 접속에서만 유지됩니다.")
+
+
+def load_failed():
+    try:
+        return FAILED_FILE.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, ValueError):
+        return []
+
+
+def save_failed(failed):
+    try:
+        FAILED_FILE.write_text("\n".join(failed), encoding="utf-8-sig")
+    except OSError:
+        st.warning("실패 목록을 파일에 저장하지 못했습니다. 이번 접속에서만 유지됩니다.")
 
 
 # ---------- 유틸 ----------
@@ -173,6 +188,9 @@ st.caption("추가한 채널 안에서만 기간·영상 형식별로 조회수 
 if "channels" not in st.session_state:
     st.session_state["channels"] = load_channels()
 channels = st.session_state["channels"]
+if "failed" not in st.session_state:
+    st.session_state["failed"] = load_failed()
+failed = st.session_state["failed"]
 
 with st.sidebar:
     api_key = get_api_key()
@@ -188,17 +206,54 @@ with st.sidebar:
         if not api_key:
             st.error("API 키를 먼저 입력해 주세요.")
         else:
-            for line in filter(str.strip, new_text.splitlines()):
+            lines = [x.strip() for x in new_text.splitlines() if x.strip()]
+            added = 0
+            progress = st.progress(0.0)
+            for i, line in enumerate(lines):
                 try:
                     found = find_channel(api_key, line)
-                except RuntimeError as e:
-                    st.error(str(e))
+                except (RuntimeError, requests.RequestException) as e:
+                    # 할당량 초과·통신 오류: 남은 줄도 잃지 않도록 실패 목록에 보관
+                    st.error(f"추가를 중단했습니다. 남은 {len(lines) - i}개는 실패 목록에 보관합니다. {e}")
+                    failed.extend(x for x in lines[i:] if x not in failed)
                     break
                 if found:
                     channels[found[0]] = found[1]
-                else:
-                    st.error(f"채널을 찾지 못했습니다: {line}")
+                    added += 1
+                    if line in failed:
+                        failed.remove(line)
+                elif line not in failed:
+                    failed.append(line)
+                progress.progress((i + 1) / len(lines))
             save_channels(channels)
+            save_failed(failed)
+            st.success(f"{len(lines)}개 중 {added}개 추가")
+
+    if failed:
+        with st.expander(f"찾지 못한 채널 {len(failed)}개", expanded=True):
+            st.code("\n".join(failed), language=None)
+            st.download_button("목록 저장 (txt)", "\n".join(failed).encode("utf-8-sig"),
+                               file_name="failed_channels.txt", use_container_width=True)
+            if st.button("실패 목록 비우기", use_container_width=True):
+                failed.clear()
+                save_failed(failed)
+                st.rerun()
+
+    if channels:
+        if st.button("채널 전체 삭제", use_container_width=True):
+            st.session_state["confirm_clear"] = True
+        if st.session_state.get("confirm_clear"):
+            st.warning(f"채널 {len(channels)}개를 모두 삭제할까요? 되돌릴 수 없습니다.")
+            yes, no = st.columns(2)
+            if yes.button("삭제", type="primary", use_container_width=True):
+                channels.clear()
+                save_channels(channels)
+                st.session_state.pop("confirm_clear")
+                st.session_state.pop("df", None)
+                st.rerun()
+            if no.button("취소", use_container_width=True):
+                st.session_state.pop("confirm_clear")
+                st.rerun()
 
     with st.expander(f"등록된 채널 {len(channels)}개"):
         for cid, ch in list(channels.items()):
@@ -228,7 +283,7 @@ with st.sidebar:
     min_views = st.number_input("최소 조회수", min_value=0, value=0, step=100000)
 
     run = st.button("검색", type="primary", use_container_width=True)
-    st.caption("버전 v6 (내 채널 검색)")
+    st.caption("버전 v8 (내 채널 검색)")
 
 if run:
     if not api_key:
